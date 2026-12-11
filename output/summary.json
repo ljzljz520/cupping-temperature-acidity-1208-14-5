@@ -1,0 +1,64 @@
+{
+  "records": 4000000,
+  "cups": 4120,
+  "elapsed_sec": 0.0287,
+  "clean": {
+    "total_records": 4000000,
+    "kept_records": 3509318,
+    "dropped_records": 490682,
+    "cups_with_no_valid_reading": 0
+  },
+  "datasets": [
+    {
+      "dataset": "group1",
+      "support": [
+        "cold",
+        "mid",
+        "hot"
+      ],
+      "missing": [],
+      "raw_delta": -0.2937,
+      "std_delta": 0.5996,
+      "flip": true,
+      "between": -0.8932,
+      "within": 0.5995
+    },
+    {
+      "dataset": "group2",
+      "support": [
+        "cold",
+        "mid"
+      ],
+      "missing": [
+        "hot"
+      ],
+      "raw_delta": -0.3089,
+      "std_delta": 0.6072,
+      "flip": true,
+      "between": -0.9149,
+      "within": 0.606
+    },
+    {
+      "dataset": "acid_batch",
+      "support": [
+        "cold",
+        "mid",
+        "hot"
+      ],
+      "missing": [],
+      "raw_delta": 0.2189,
+      "std_delta": 1.1112,
+      "flip": false,
+      "between": -0.8923,
+      "within": 1.1112
+    }
+  ],
+  "detection": {
+    "lift": 0.5112102522908583,
+    "detected": true,
+    "threshold": 0.3,
+    "delta_observed": 1.1112102522908582
+  },
+  "all_checks_pass": true,
+  "html": "output/cup_temp_acidity.html"
+}
