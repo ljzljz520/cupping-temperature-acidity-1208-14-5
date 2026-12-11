@@ -1,7 +1,7 @@
 {
   "records": 4000000,
   "cups": 4120,
-  "elapsed_sec": 0.0287,
+  "elapsed_sec": 0.1183,
   "clean": {
     "total_records": 4000000,
     "kept_records": 3509318,
@@ -60,5 +60,15 @@
     "delta_observed": 1.1112102522908582
   },
   "all_checks_pass": true,
-  "html": "output/cup_temp_acidity.html"
+  "html": "output/cup_temp_acidity.html",
+  "review": {
+    "pots": 16,
+    "rebrews": [
+      "P12"
+    ],
+    "diluted_pot": "P11",
+    "diluted_drop": 1.2893,
+    "heat_loss_all_correct": true,
+    "click_p95_ms": 0.009
+  }
 }

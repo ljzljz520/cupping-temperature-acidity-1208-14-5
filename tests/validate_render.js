@@ -20,12 +20,16 @@ function makeEl() {
     setAttribute(k, v) { this.attrs[k] = v; },
     appendChild(c) { this.children.push(c); },
     addEventListener() {},
+    getBoundingClientRect() { return { left: 0, width: 900 }; },
   };
 }
 const elements = {};
 const ids = ["bd", "tol", "tabs", "chart", "decomp", "summary",
   "tier-table", "control", "clean-kv", "batch", "drill",
-  "drill-title", "drill-body", "batch-card"];
+  "drill-title", "drill-body", "batch-card",
+  "review-banner", "review-table", "anticheat-table", "dilute-box",
+  "heatloss-kv", "order-box", "intervention-box",
+  "track-svg", "locate-box", "track-perf", "review-card"];
 const document = {
   getElementById(id) {
     if (!elements[id]) elements[id] = makeEl();
@@ -42,18 +46,18 @@ const document = {
     return el;
   },
   querySelector(sel) {
-    if (sel === "#tier-table tbody") {
-      const el = makeEl();
-      return el;
-    }
-    return makeEl();
+    const key = "qs:" + sel;
+    if (!elements[key]) elements[key] = makeEl();
+    return elements[key];
   },
 };
 const sandbox = {
   document,
   console,
   setTimeout, clearTimeout,
+  performance: { now: () => Number(process.hrtime.bigint() / 1000n) / 1000 },
 };
+sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox, { filename: "embedded.js" });
 
@@ -112,5 +116,82 @@ assert(elements["drill-body"].innerHTML.includes("无观测") ||
 setCurrent(1); // 切到组2
 openDrill("hot");
 assert(elements["drill-body"].innerHTML.includes("无观测"), "组2热杯下钻显示无观测");
+
+// ==================== 冲煮复盘单 / 反作弊 / 失温 / 轨迹 ====================
+if (DATA.review) {
+  const rv = DATA.review;
+
+  // 复盘单：只对真偏酸壶（控制入口温区后残差仍超阈）登记复冲
+  assert(rv.pots.length === 16, "复盘单覆盖全部 16 壶");
+  const rebrewPots = rv.rebrews.map(r => r.pot_id);
+  assert(rebrewPots.length === 1 && rebrewPots[0] === "P12",
+    "仅真偏酸壶 P12 触发复冲（温度偏差不进复冲）");
+  rv.rebrews.forEach(r =>
+    assert(r.resid_mean >= DATA.meta.rebrew_tol, "复冲残差超过阈值"));
+  // 冲淡壶与失温壶不得触发复冲
+  const p11 = rv.pots.find(p => p.pot_id === "P11");
+  assert(p11.rebrew === false && p11.action.includes("溯源"),
+    "冲淡壶走溯源而非复冲");
+
+  // 反作弊：单温区对照壶置换漂移绝不超过 0.1 级
+  const single = rv.anti_cheat.filter(a => a.single_tier);
+  assert(single.every(a => a.max_perm_drift <= DATA.meta.anti_cheat_max_false),
+    "同壶换区对照组无超过 0.1 级的假改善");
+  assert(rv.diluted.pot_id === "P11", "顺藤摸瓜把冲淡追回原壶 P11");
+  assert(rv.diluted.within_tolerance && rv.diluted.permutation_stable,
+    "冲淡降幅核对通过且置换稳定");
+  assert(Math.abs(rv.diluted.estimated_drop - rv.diluted.calibrated_drop) <= 0.15,
+    "冲淡标定降幅估计误差 ≤0.15 级");
+
+  // 30 份失温：两类拆干净，证据归原壶
+  const cm = rv.heat_confusion;
+  assert(cm.n === 30 && cm.all_correct, "30 份失温样本两类零混淆");
+  const knownPots = new Set(rv.pots.map(p => p.pot_id));
+  assert(rv.heat_loss.every(c => knownPots.has(c.pot_id)),
+    "所有失温证据均归回真实壶号");
+  assert(rv.heat_loss.filter(c => c.true_label === "brew_deficit")
+    .every(c => c.classified === "brew_deficit"), "壶温不足全部判对");
+  assert(rv.heat_loss.filter(c => c.true_label === "table_cool")
+    .every(c => c.classified === "table_cool"), "桌边放凉全部判对");
+
+  // 顺序混杂：封存换序试饮确认后维持曲线，无法分清才发补测单
+  rv.order_decisions.forEach(d => {
+    assert(d.verdict === "sealed_ok", "封存换序试饮可拆顺序混杂");
+    assert(d.recommendation.includes("维持曲线"), "确认顺序效应后维持曲线不复冲");
+  });
+  assert(rv.intervention.validated === true, "真降温干预验证通过");
+  assert(rv.intervention.entry_drop_c >= 5.0, "干预杯入口温实降约 6℃");
+
+  // 多轨轨迹：120 段、四核、点击定位与 P95 预算
+  assert(DATA.tracks.length === DATA.track_meta.n_tracks &&
+         DATA.tracks.length === 120, "渲染 120 段温度轨迹");
+  assert(DATA.track_meta.workers === 4, "轨迹由四核并行归约");
+  assert(elements["track-svg"].children.length >= 120,
+    "SVG 渲染出全部轨迹图元");
+
+  // 点击定位在 mock DOM 中执行并测 P95（预算 85ms）
+  const locate = (i, s) => vm.runInContext(`locateTrackPoint(${i}, ${s})`, sandbox);
+  const latencies = [];
+  for (let i = 0; i < 200; i++) {
+    const ti = i % 120, sec = (i * 37) % DATA.track_meta.track_seconds;
+    const t0 = Number(process.hrtime.bigint() / 1000n) / 1000;
+    locate(ti, sec);
+    latencies.push(Number(process.hrtime.bigint() / 1000n) / 1000 - t0);
+  }
+  latencies.sort((a, b) => a - b);
+  const p95 = latencies[Math.floor(latencies.length * 0.95)];
+  assert(p95 < DATA.meta.click_p95_budget,
+    `点击定位 P95=${p95.toFixed(2)}ms < ${DATA.meta.click_p95_budget}ms`);
+  const last = vm.runInContext("window.__lastLocate", sandbox);
+  const t = DATA.tracks[last.trackIndex];
+  assert(t.pot_id && last.second >= 0, "定位结果回带壶号与采样秒");
+  assert(elements["locate-box"].innerHTML.includes(t.pot_id),
+    "定位框显示原始采样点壶号与温度");
+  const acBody = elements["qs:#anticheat-table tbody"];
+  assert(acBody.children.length === rv.anti_cheat.length,
+    "反作弊表逐壶渲染置换漂移结果");
+  assert(elements["dilute-box"].innerHTML.includes("P11"),
+    "冲淡溯源结果已渲染");
+}
 
 console.log("\n全部渲染契约校验通过:", htmlPath);

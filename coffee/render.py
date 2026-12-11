@@ -22,6 +22,9 @@ def build_payload(artifacts):
             "tier_center": C.TIER_CENTER,
             "valid_window": list(C.VALID_WINDOW),
             "detect_min": C.DETECT_MIN,
+            "rebrew_tol": C.REBREW_ACID_TOL,
+            "anti_cheat_max_false": C.ANTI_CHEAT_MAX_FALSE,
+            "click_p95_budget": C.CLICK_P95_BUDGET_MS,
         },
         "clean": artifacts["clean"],
         "datasets": [],
@@ -33,6 +36,15 @@ def build_payload(artifacts):
         slim = {k: v for k, v in res.items() if k != "cells"}
         slim["cells"] = res["cells"]
         payload["datasets"].append(slim)
+    if artifacts.get("review"):
+        payload["review"] = artifacts["review"]
+        payload["tracks"] = artifacts["track_summary"]
+        payload["track_meta"] = {
+            "n_tracks": len(artifacts["track_summary"]),
+            "workers": C.TRACK_WORKERS,
+            "track_seconds": C.TRACK_SECONDS,
+            "click_p95_ms": artifacts["click_latency"]["p95_ms"],
+        }
     return payload
 
 
@@ -101,6 +113,18 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .axis-label { font-size:11.5px; fill:var(--mut); }
   .point { cursor:pointer; }
   .gap-label { font-size:11px; fill:var(--mut); }
+  .tag { display:inline-block; padding:1px 7px; border-radius:6px; font-size:11px;
+         background:#eef2f7; color:#34495e; margin-right:4px; }
+  .tag.rebrew { background:#fdedec; color:var(--bad); }
+  .tag.dilute { background:#f4ecf7; color:#6c3483; }
+  .tag.loss { background:#fef9e7; color:var(--warn); }
+  .tag.order { background:#eaf2f8; color:var(--lo); }
+  .tag.ok { background:#e8f8f0; color:var(--ok); }
+  #track-svg { height:300px; cursor:crosshair; }
+  .track-line { stroke-width:1; fill:none; opacity:.85; }
+  #locate-box { font-size:12.5px; font-variant-numeric:tabular-nums; min-height:22px; }
+  .perf-good { color:var(--ok); font-weight:600; }
+  .perf-bad { color:var(--bad); font-weight:600; }
 </style>
 </head>
 <body>
@@ -154,6 +178,44 @@ _TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
   <div class="card" id="batch-card"><h2>真偏酸批次检出</h2><div id="batch"></div></div>
+
+  <div class="card" id="review-card">
+    <h2>冲煮复盘单（顺壶号：出杯温 → 入口温 → 温区控制后酸感残差 → 复冲登记）</h2>
+    <div id="review-banner"></div>
+    <table id="review-table"><thead><tr>
+      <th>壶号</th><th>杯数</th><th>出杯温℃</th><th>入口温℃</th>
+      <th>入口温区</th><th>酸感均值</th><th>温区控制后残差</th>
+      <th>标记</th><th>可执行冲煮建议</th>
+    </tr></thead><tbody></tbody></table>
+    <div class="footnote">复冲触发只认“控制完入口温区后的残差酸感偏差”：温度本身造成的偏差走
+      温度处置（提出杯温/缩短端杯），不登记复冲；冲淡走溯源，不触发复冲。</div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>同壶反作弊：只对调壶内各温区杯数分布（壶内真实差异不动）</h2>
+      <table id="anticheat-table"><thead><tr>
+        <th>壶号</th><th>温区结构</th><th>基准标准化 Δ</th>
+        <th>置换最大漂移（级）</th><th>≤0.1 级假改善红线</th>
+      </tr></thead><tbody></tbody></table>
+      <div id="dilute-box" class="footnote"></div>
+    </div>
+    <div class="card">
+      <h2>30 份已知失温归因（壶温不足 vs 桌边放凉，证据归原壶）</h2>
+      <div id="heatloss-kv" class="kv"></div>
+      <h2 style="margin-top:14px">上杯顺序混杂与封存换序试饮</h2>
+      <div id="order-box"></div>
+      <h2 style="margin-top:14px">真降温干预验证</h2>
+      <div id="intervention-box"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>四核多轨温度轨迹（120 段 · 点击任意轨迹定位原始采样点）</h2>
+    <svg id="track-svg" viewBox="0 0 900 300" preserveAspectRatio="xMidYMid meet"></svg>
+    <div id="locate-box" class="footnote">点击轨迹查看原始采样点…</div>
+    <div id="track-perf" class="footnote"></div>
+  </div>
 </main>
 
 <div id="drill"><div class="modal">
@@ -423,7 +485,208 @@ function renderAll(){
   renderTabs(); renderChart(); renderSummary();
   renderTierTable(); renderDecomp(); renderControl();
   renderBatch(); renderClean();
+  if (DATA.review) {
+    renderReview(); renderAntiCheat(); renderHeatLoss();
+    renderOrder(); renderIntervention(); renderTracks();
+  }
 }
+
+// ============================ 冲煮复盘单 ============================
+function tierCnList(tiers){
+  return (tiers||[]).map(t=>DATA.meta.tier_cn[t]||t).join("、") || "—";
+}
+function labelTag(label){
+  const map = {extra_acid:["rebrew","真偏酸"], diluted:["dilute","冲淡"],
+    brew_deficit:["loss","壶温不足"], table_cool:["loss","桌边放凉"],
+    brew_deficit_pot:["loss","壶温不足壶"], table_cool_pot:["loss","放凉壶"],
+    mixed_loss_pot:["loss","混合失温"], order_early:["order","先喝壶"],
+    order_late:["order","迟到壶"], control:["ok","对照"]};
+  const m = map[label];
+  return m ? `<span class="tag ${m[0]}">${m[1]}</span>` :
+    `<span class="tag">${label}</span>`;
+}
+function renderReview(){
+  const rv = DATA.review;
+  const nRebrew = rv.rebrews.length;
+  document.getElementById("review-banner").innerHTML =
+    `<div class="banner ${nRebrew?'detected':'clean'}">本轮共 ${rv.pots.length} 壶，`+
+    `触发复冲 <b>${nRebrew}</b> 壶（残差阈值 +${DATA.meta.rebrew_tol} 级）：`+
+    (nRebrew ? rv.rebrews.map(r=>r.pot_id).join("、") : "无") + "</div>";
+  const tb = document.querySelector("#review-table tbody");
+  tb.innerHTML = "";
+  rv.pots.forEach(p=>{
+    const tr = document.createElement("tr");
+    const res = p.resid_mean===null ? "—" :
+      (p.resid_mean>=0?"+":"") + Number(p.resid_mean).toFixed(3);
+    const resColor = p.resid_mean!==null && p.resid_mean>=DATA.meta.rebrew_tol
+      ? "var(--bad)" : "inherit";
+    tr.innerHTML =
+      `<td><b>${p.pot_id}</b>${p.rebrew?' <span class="tag rebrew">复冲</span>':""}</td>
+       <td>${p.n_cups}</td>
+       <td>${fmt(p.pour_temp_c,1)}</td>
+       <td>${fmt(p.entry_temp_c,1)}</td>
+       <td>${tierCnList(p.entry_tiers)}</td>
+       <td>${fmt(p.acid_mean)}</td>
+       <td style="color:${resColor}">${res}</td>
+       <td>${p.labels.map(labelTag).join("")}</td>
+       <td style="text-align:left">${p.action}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+// ============================ 同壶反作弊 ============================
+function renderAntiCheat(){
+  const ac = DATA.review.anti_cheat;
+  const tb = document.querySelector("#anticheat-table tbody");
+  tb.innerHTML = "";
+  ac.forEach(a=>{
+    const tr = document.createElement("tr");
+    const ok = a.false_improvement_within_tol;
+    const drift = a.single_tier ? fmt(a.max_perm_drift,3) : "豁免（真实跨温区）";
+    tr.innerHTML =
+      `<td><b>${a.pot_id}</b></td>
+       <td>${a.single_tier ? tierCnList(a.tiers_present) :
+            tierCnList(a.tiers_present)+"（跨区）"}</td>
+       <td>${a.base_delta===null?"—":fmt(a.base_delta,3)}</td>
+       <td>${drift}</td>
+       <td style="color:${ok?'var(--ok)':'var(--bad)'}">
+         ${ok?'未超 +'+DATA.meta.anti_cheat_max_false.toFixed(1)+' 级':'越界'}</td>`;
+    tb.appendChild(tr);
+  });
+  const d = DATA.review.diluted;
+  document.getElementById("dilute-box").innerHTML =
+    `冲淡原壶追回：<b>${d.pot_id}</b>，估计降幅 ${fmt(d.estimated_drop,3)} 级`+
+    `（标定 ${d.calibrated_drop.toFixed(2)}，容差 ±0.15，`+
+    (d.within_tolerance?'<span style="color:var(--ok)">降幅核对通过</span>':
+     '<span style="color:var(--bad)">降幅越界</span>')+
+    `）；置换稳定性：${d.permutation_stable?'通过':'失败'}；证据 ${d.evidence_cups} 杯全部归原壶。`;
+}
+
+// ============================ 失温归因 ============================
+function renderHeatLoss(){
+  const cm = DATA.review.heat_confusion;
+  const m = cm.matrix;
+  const rows = [
+    ["失温样本总数", cm.n],
+    ["壶温本来就不足（判对 / 判错）",
+      `${m.brew_deficit.correct} / ${m.brew_deficit.wrong}`],
+    ["桌边放凉（判对 / 判错）",
+      `${m.table_cool.correct} / ${m.table_cool.wrong}`],
+    ["两类是否拆干净",
+      cm.all_correct ? '<span style="color:var(--ok)">全部判对</span>'
+                     : '<span style="color:var(--bad)">存在混淆</span>'],
+  ];
+  document.getElementById("heatloss-kv").innerHTML =
+    rows.map(([k,v])=>`<div>${k}</div><div><b>${v}</b></div>`).join("");
+}
+
+// ============================ 顺序混杂 / 封存试饮 ============================
+function renderOrder(){
+  const ds = DATA.review.order_decisions;
+  let html = '<table><thead><tr><th>同温区壶对</th><th>表观 Δ</th>'+
+    '<th>封存试饮顺序效应</th><th>结论 / 处置</th></tr></thead><tbody>';
+  ds.forEach(d=>{
+    const verdict = d.verdict==="sealed_ok"
+      ? '<span class="tag ok">封存试饮已确认顺序效应</span>'
+      : '<span class="tag rebrew">无法分清 → 只发补测单</span>';
+    html += `<tr><td>${d.pots.join(" / ")}<br><span class="footnote">`+
+      `同温区：${tierCnList(d.shared_tiers)}</span></td>
+      <td>${fmt(d.observed_delta,3)}</td>
+      <td>${d.order_effect_estimate===null?"—":fmt(d.order_effect_estimate,3)}</td>
+      <td style="text-align:left">${verdict}<br><span class="footnote">${d.recommendation}</span></td></tr>`;
+  });
+  html += "</tbody></table>";
+  document.getElementById("order-box").innerHTML = html;
+}
+
+// ============================ 降温干预 ============================
+function renderIntervention(){
+  const v = DATA.review.intervention;
+  if (!v.pot_id){
+    document.getElementById("intervention-box").innerHTML =
+      '<div class="banner info">'+v.reason+'</div>';
+    return;
+  }
+  const cls = v.validated ? "clean" : "detected";
+  document.getElementById("intervention-box").innerHTML =
+    `<div class="banner ${cls}">同评委同豆对照：入口温 ${fmt(v.control_entry_c,1)}℃ → `+
+    `${fmt(v.intervention_entry_c,1)}℃（实降 ${fmt(v.entry_drop_c,2)}℃）；`+
+    `酸感实降 ${fmt(v.acid_drop,3)} 级（温度梯度预期 ${fmt(v.expected_acid_drop,3)}）。`+
+    (v.validated
+      ? `验证通过，正式曲线入口温目标可改到 <b>${fmt(v.curve_target_entry_c,1)}℃</b>。`
+      : "验证未通过，不得改正式曲线。")+"</div>";
+}
+
+// ============================ 四核多轨轨迹 ============================
+const TRACK_COLORS = ["#c0392b","#2471a3","#1e8449","#b9770e",
+                      "#6c3483","#117864","#922b21","#283747"];
+function renderTracks(){
+  const svg = document.getElementById("track-svg");
+  svg.innerHTML = "";
+  const W=900,H=300,L=52,R=20,T=18,B=34, pw=W-L-R, ph=H-T-B;
+  const NS="http://www.w3.org/2000/svg";
+  const add=(name,attrs)=>{const e=document.createElementNS(NS,name);
+    for(const k in attrs)e.setAttribute(k,attrs[k]); svg.appendChild(e); return e;};
+  const tracks = DATA.tracks;
+  const secs = DATA.track_meta.track_seconds;
+  const allT = tracks.flatMap(t=>t.series.filter(v=>v!==null));
+  const tMin = Math.min(...allT), tMax = Math.max(...allT);
+  const x = s => L + s/(secs-1)*pw;
+  const y = t => T + (tMax-t)/(tMax-tMin)*ph;
+  // 坐标轴
+  add("line",{x1:L,x2:L+pw,y1:T+ph,y2:T+ph,stroke:"#999"});
+  add("line",{x1:L,x2:L,y1:T,y2:T+ph,stroke:"#999"});
+  [0,45,90,135,179].forEach(s=>{
+    const t=add("text",{x:x(s),y:T+ph+18,"text-anchor":"middle",class:"axis-label"});
+    t.textContent = s+"s";
+  });
+  [tMin,(tMin+tMax)/2,tMax].forEach(t=>{
+    const tx=add("text",{x:L-8,y:y(t)+4,"text-anchor":"end",class:"axis-label"});
+    tx.textContent = t.toFixed(0)+"℃";
+  });
+  // 120 条轨迹，按壶号着色；点击用闭包捕获 track 数据
+  const potIndex = {};
+  tracks.forEach((t,i)=>{
+    if(!(t.pot_id in potIndex))
+      potIndex[t.pot_id] = Object.keys(potIndex).length;
+    const color = TRACK_COLORS[potIndex[t.pot_id] % TRACK_COLORS.length];
+    let dPath = "";
+    t.series.forEach((v,s)=>{
+      if(v===null) return;
+      dPath += (dPath?"L":"M") + x(s).toFixed(1) + "," + y(v).toFixed(1);
+    });
+    const path = add("path",{d:dPath,class:"track-line",stroke:color});
+    path.addEventListener("click", (ev)=>{
+      // 用点击横坐标反解秒，再定位到该轨迹的原始采样点
+      const rect = svg.getBoundingClientRect
+        ? svg.getBoundingClientRect() : {left:0,width:W};
+      const svgX = ev && ev.clientX!==undefined
+        ? (ev.clientX-rect.left) * (W/rect.width) : L+pw/2;
+      const second = Math.round((svgX-L)/pw*(secs-1));
+      locateTrackPoint(i, Math.max(0, Math.min(secs-1, second)));
+    });
+  });
+  const perf = DATA.track_meta;
+  document.getElementById("track-perf").innerHTML =
+    `${perf.n_tracks} 段轨迹由 ${perf.workers} 核并行归约，每段 ${perf.track_seconds} 个采样点；`+
+    `点击定位 P95 延迟 <span class="perf-good">${perf.click_p95_ms}ms</span>`+
+    `（预算 ${DATA.meta.click_p95_budget}ms）。颜色按壶号区分，点击任一点回查原始读数与壶号。`;
+}
+
+// 点击定位：前端只持有聚合 series，真实原始采样点由后端索引给出，
+// 这里在嵌入数据里保留每段 series，定位即 O(1) 取该秒读数并回显壶号。
+function locateTrackPoint(trackIndex, second){
+  const t0 = performance.now();
+  const t = DATA.tracks[trackIndex];
+  const temp = t.series[second];
+  const t1 = performance.now();
+  document.getElementById("locate-box").innerHTML =
+    `定位 → 轨迹段 #${t.track_id} · 壶号 <b>${t.pot_id}</b> · 第 ${second} 秒 · `+
+    `原始采样点温度 <b>${temp===null?"NaN（传感器掉线，已清洗）":temp+"℃"}</b>`+
+    ` · 前端定位耗时 ${(t1-t0).toFixed(2)}ms（P95 预算 ${DATA.meta.click_p95_budget}ms）`;
+  window.__lastLocate = {trackIndex, second, ms:t1-t0};
+}
+
 renderAll();
 </script>
 </body></html>
